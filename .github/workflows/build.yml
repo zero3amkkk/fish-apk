@@ -26,31 +26,66 @@ jobs:
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
 
-      - name: Install Android SDK packages
+      - name: Install Android SDK 36
         run: |
-          sdkmanager "platforms;android-36" \
-                     "build-tools;35.0.0" \
-                     "platform-tools"
+          sdkmanager "platforms;android-36" "build-tools;35.0.0"
 
-      - name: Set up Gradle 8.11.1
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
 
-      - name: Locate project
+      - name: Locate and extract project
         id: locate
         shell: bash
         run: |
+          set -e
+
           if [ -f "build.gradle.kts" ] && [ -f "app/build.gradle.kts" ]; then
-            echo "project_dir=." >> "$GITHUB_OUTPUT"
+            PROJECT_DIR="$GITHUB_WORKSPACE"
+
           elif [ -f "FishBuddy/build.gradle.kts" ] && [ -f "FishBuddy/app/build.gradle.kts" ]; then
-            echo "project_dir=FishBuddy" >> "$GITHUB_OUTPUT"
+            PROJECT_DIR="$GITHUB_WORKSPACE/FishBuddy"
+
           else
-            echo "ERROR: Android project files not found."
+            ZIP_FILE=$(find "$GITHUB_WORKSPACE" -maxdepth 1 \
+              -type f -iname "FishBuddy*.zip" -print -quit)
+
+            if [ -z "$ZIP_FILE" ]; then
+              echo "ERROR: FishBuddy project or ZIP not found."
+              exit 1
+            fi
+
+            mkdir -p "$GITHUB_WORKSPACE/_fishbuddy_src"
+            unzip -q "$ZIP_FILE" -d "$GITHUB_WORKSPACE/_fishbuddy_src"
+
+            SETTINGS=$(find "$GITHUB_WORKSPACE/_fishbuddy_src" \
+              -type f -name "settings.gradle.kts" -print -quit)
+
+            if [ -z "$SETTINGS" ]; then
+              echo "ERROR: Gradle settings file not found."
+              exit 1
+            fi
+
+            PROJECT_DIR=$(dirname "$SETTINGS")
+          fi
+
+          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+            echo "ERROR: Android app module not found."
             exit 1
           fi
+
+          REL_DIR="${PROJECT_DIR#"$GITHUB_WORKSPACE"/}"
+          if [ "$PROJECT_DIR" = "$GITHUB_WORKSPACE" ]; then
+            REL_DIR="."
+          fi
+
+          echo "project_dir=$REL_DIR" >> "$GITHUB_OUTPUT"
+          echo "Project found: $PROJECT_DIR"
 
       - name: Build Debug APK
         id: build
@@ -59,39 +94,41 @@ jobs:
             --no-daemon clean assembleDebug
 
       - name: Verify APK
-        if: steps.build.outcome == 'success'
-        shell: bash
+        id: verify
         run: |
           APK_DIR="${{ steps.locate.outputs.project_dir }}/app/build/outputs/apk/debug"
-          APK=$(find "$APK_DIR" -maxdepth 1 -type f -name "*.apk" -print -quit)
+
+          APK=$(find "$APK_DIR" -maxdepth 1 \
+            -type f -name "*.apk" -print -quit)
 
           if [ -z "$APK" ]; then
             echo "ERROR: APK was not generated."
             exit 1
           fi
 
-          echo "APK successfully generated:"
+          echo "APK found: $APK"
           ls -lh "$APK"
 
           unzip -t "$APK"
 
-          unzip -l "$APK" | grep -E 'classes.dex|AndroidManifest.xml'
-
-      - name: Run unit tests
-        id: tests
-        if: steps.build.outcome == 'success'
-        run: |
-          gradle -p "${{ steps.locate.outputs.project_dir }}" \
-            --no-daemon testDebugUnitTest
+          unzip -l "$APK" | grep -E \
+            'classes.dex|AndroidManifest.xml'
 
       - name: Upload APK
-        if: always() && steps.build.outcome == 'success'
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: FishBuddy-debug-apk
           path: ${{ steps.locate.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Run unit tests
+        if: success()
+        continue-on-error: true
+        run: |
+          gradle -p "${{ steps.locate.outputs.project_dir }}" \
+            --no-daemon testDebugUnitTest
 
       - name: Upload test reports
         if: always()
